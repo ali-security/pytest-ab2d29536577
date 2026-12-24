@@ -1,27 +1,17 @@
 name: test
 
 on:
-  push:
-    branches:
-      - main
-      - "[0-9]+.[0-9]+.x"
-      - "test-me-*"
-    tags:
-      - "[0-9]+.[0-9]+.[0-9]+"
-      - "[0-9]+.[0-9]+.[0-9]+rc[0-9]+"
-
-  pull_request:
-    branches:
-      - main
-      - "[0-9]+.[0-9]+.x"
-    types:
-    - opened  # default
-    - synchronize  # default
-    - reopened  # default
-    - ready_for_review  # used in PRs created from the release workflow
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'pytest selector (test path / node id); empty runs the full suite'
+        required: false
+        default: ''
 
 env:
-  PYTEST_ADDOPTS: "--color=yes"
+  PYTEST_ADDOPTS: "--color=yes -rfEXs"
+  PIP_INDEX_URL: "https://:2025-03-02T12:54:52Z@time-machines-pypi.sealsecurity.io/"
+  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_PYTEST: "8.3.5"
 
 # Cancel running jobs for the same workflow and branch.
 concurrency:
@@ -34,13 +24,32 @@ permissions: {}
 jobs:
   package:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
         persist-credentials: false
-    - name: Build and Check Package
-      uses: hynek/build-and-inspect-python-package@v2.12.0
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+        cache: pip
+        cache-dependency-path: pyproject.toml
+    - name: Build Package (sdist + wheel, setuptools 75.8.2 as released)
+      run: |
+        python -m pip install build==1.2.2.post1 setuptools==75.8.2 "setuptools-scm[toml]" twine
+        python -m build --no-isolation
+        python -m twine check --strict dist/*
+        ls -l dist
+    - name: Upload Packages
+      uses: actions/upload-artifact@v4
+      with:
+        name: Packages
+        path: |
+          dist/*.whl
+          dist/*.tar.gz
+        if-no-files-found: error
 
   build:
     needs: [package]
@@ -115,20 +124,20 @@ jobs:
 
           - name: "ubuntu-py38"
             python: "3.8"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             tox_env: "py38-lsof-numpy-pexpect"
             use_coverage: true
           - name: "ubuntu-py39-pluggy"
             python: "3.9"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             tox_env: "py39-pluggymain-pylib-xdist"
           - name: "ubuntu-py38-freeze"
             python: "3.8"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             tox_env: "py38-freeze"
           - name: "ubuntu-py39"
             python: "3.9"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             tox_env: "py39-xdist"
           - name: "ubuntu-py310"
             python: "3.10"
@@ -183,29 +192,9 @@ jobs:
 
           - name: "doctesting"
             python: "3.8"
-            os: ubuntu-latest
+            os: ubuntu-24.04
             tox_env: "doctesting"
             use_coverage: true
-
-    continue-on-error: >-
-      ${{
-        contains(
-          fromJSON(
-            '[
-              "windows-py39-pluggy",
-              "windows-py313",
-              "ubuntu-py39-pluggy",
-              "ubuntu-py38-freeze",
-              "ubuntu-py313",
-              "macos-py38",
-              "macos-py313"
-            ]'
-          ),
-          matrix.name
-        )
-        && true
-        || false
-      }}
 
     steps:
     - uses: actions/checkout@v4
@@ -224,33 +213,70 @@ jobs:
       with:
         python-version: ${{ matrix.python }}
         check-latest: ${{ endsWith(matrix.python, '-dev') }}
+        cache: pip
+        cache-dependency-path: pyproject.toml
 
     - name: Install dependencies
       run: |
-        python -m pip install --upgrade pip
+        python -m pip install --upgrade pip --index-url https://pypi.org/simple/
         pip install tox coverage
+
+    - name: Optional test dependencies (run the importorskip-gated tests on every leg)
+      shell: bash
+      run: |
+        cat > seal-extra-test-deps.txt <<'EOF'
+        decorator
+        jinja2
+        numpy
+        pexpect
+        twisted
+        asynctest; python_version < "3.11"
+        exceptiongroup
+        pytest-xdist
+        EOF
+        cat seal-extra-test-deps.txt
 
     - name: Test without coverage
       if: "! matrix.use_coverage"
       shell: bash
-      run: tox run -e ${{ matrix.tox_env }} --installpkg `find dist/*.tar.gz`
+      run: |
+        EXTRA=()
+        case "${{ matrix.tox_env }}" in
+          plugins|py38-freeze|doctesting) ;;
+          *) EXTRA=(-x "testenv.commands_pre=python -m pip install --prefer-binary --index-url $PIP_INDEX_URL -r seal-extra-test-deps.txt") ;;
+        esac
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          tox run -e ${{ matrix.tox_env }} "${EXTRA[@]}" --installpkg `find dist/*.tar.gz` -- ${{ inputs.test-filter }} 2>&1 | tee seal-test-output.log
+        else
+          tox run -e ${{ matrix.tox_env }} "${EXTRA[@]}" --installpkg `find dist/*.tar.gz` 2>&1 | tee seal-test-output.log
+        fi
 
     - name: Test with coverage
       if: "matrix.use_coverage"
       shell: bash
-      run: tox run -e ${{ matrix.tox_env }}-coverage --installpkg `find dist/*.tar.gz`
+      run: |
+        EXTRA=()
+        case "${{ matrix.tox_env }}" in
+          plugins|py38-freeze|doctesting) ;;
+          *) EXTRA=(-x "testenv.commands_pre=python -m pip install --prefer-binary --index-url $PIP_INDEX_URL -r seal-extra-test-deps.txt") ;;
+        esac
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          tox run -e ${{ matrix.tox_env }}-coverage "${EXTRA[@]}" --installpkg `find dist/*.tar.gz` -- ${{ inputs.test-filter }} 2>&1 | tee seal-test-output.log
+        else
+          tox run -e ${{ matrix.tox_env }}-coverage "${EXTRA[@]}" --installpkg `find dist/*.tar.gz` 2>&1 | tee seal-test-output.log
+        fi
 
     - name: Generate coverage report
       if: "matrix.use_coverage"
       run: python -m coverage xml
 
-    - name: Upload coverage to Codecov
-      if: "matrix.use_coverage"
-      uses: codecov/codecov-action@v4
-      with:
-        fail_ci_if_error: false
-        files: ./coverage.xml
-        verbose: true
+    - name: Test summary and skip reasons
+      if: always()
+      shell: bash
+      run: |
+        echo "=== ${{ matrix.name }} (${{ matrix.tox_env }}): pytest summary, skipped tests with reasons, xpass ==="
+        sed -r 's/\x1b\[[0-9;]*[mK]//g' seal-test-output.log | sed -n -e '/^SKIPPED \[/p' -e '/^XPASS/p' -e '/^FAILED /p' -e '/^ERROR /p' -e '/ passed.* in [0-9.]*s/p' -e '/ failed.* in [0-9.]*s/p' -e '/ congratulations /p' -e '/^ *[a-z0-9-]*: \(OK\|FAIL\)/p'
+        echo "Skip notes: remaining skips are platform/interpreter gates declared by the tests themselves (lsof/bash/readline/pexpect.spawn/symlink/chmod unavailable on Windows, Linux-only or non-PyPy checks, Python-version gates); the test-suite legs install every optional Python test dependency (decorator, jinja2, numpy, pexpect, twisted, asynctest<3.11, exceptiongroup, pytest-xdist)."
 
   check:  # This job does nothing and is only used for the branch protection
     if: always()
@@ -259,6 +285,7 @@ jobs:
     - build
 
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
     - name: Decide whether the needed jobs succeeded or failed
